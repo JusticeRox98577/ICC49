@@ -18,10 +18,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
-      - name: Hide the link
-        env:
-          URL: ${{ inputs.url }}
-        run: echo "::add-mask::$URL"
       - name: Download in parts and upload each to the release
         env:
           URL: ${{ inputs.url }}
