@@ -1,0 +1,70 @@
+name: Fetch image
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Time-limited download link (from /api/admin/inbox/link)
+        required: true
+      name:
+        description: File name
+        default: ICC49.img
+      tag:
+        description: Release tag
+        default: v49
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Hide the link
+        run: echo "::add-mask::${{ inputs.url }}"
+      - name: Download in parts and upload each to the release
+        env:
+          URL: ${{ inputs.url }}
+          NAME: ${{ inputs.name }}
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$NAME" \
+              --notes "Private backup of $NAME. Rejoin: cat $NAME.part-* > $NAME, then: shasum -a 256 -c SHA256SUMS.txt"
+          python3 - <<'PY'
+          import hashlib, os, subprocess, time, urllib.request
+          url, name, tag, repo = os.environ["URL"], os.environ["NAME"], os.environ["TAG"], os.environ["GITHUB_REPOSITORY"]
+          req = urllib.request.Request(url, method="HEAD")
+          size = int(urllib.request.urlopen(req).headers["Content-Length"])
+          PART = 1_800_000_000
+          have = set(subprocess.run(["gh", "release", "view", tag, "-R", repo, "--json", "assets", "-q", ".assets[].name"],
+                                    capture_output=True, text=True).stdout.split())
+          whole, sums = hashlib.sha256(), []
+          n = (size + PART - 1) // PART
+          for i in range(n):
+              start, end = i * PART, min(size, (i + 1) * PART) - 1
+              part = f"{name}.part-{i+1:02d}"
+              for attempt in range(5):
+                  try:
+                      h = hashlib.sha256(); got = 0
+                      r = urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"}), timeout=120)
+                      with open(part, "wb") as f:
+                          while chunk := r.read(8 << 20):
+                              f.write(chunk); h.update(chunk); got += len(chunk)
+                      if got != end - start + 1: raise IOError(f"short read {got}")
+                      break
+                  except Exception as e:
+                      print(f"{part}: retry after {e}", flush=True); time.sleep(10 * (attempt + 1))
+              else:
+                  raise SystemExit(f"{part}: download failed")
+              with open(part, "rb") as f:
+                  while chunk := f.read(8 << 20): whole.update(chunk)
+              sums.append(f"{h.hexdigest()}  {part}")
+              if part not in have:
+                  subprocess.run(["gh", "release", "upload", tag, part, "-R", repo, "--clobber"], check=True)
+              os.remove(part)
+              print(f"{part}: {got} bytes uploaded ({i+1}/{n})", flush=True)
+          with open("SHA256SUMS.txt", "w") as f:
+              f.write(f"{whole.hexdigest()}  {name}\n" + "\n".join(sums) + "\n")
+          subprocess.run(["gh", "release", "upload", tag, "SHA256SUMS.txt", "-R", repo, "--clobber"], check=True)
+          print(open("SHA256SUMS.txt").read())
+          PY
